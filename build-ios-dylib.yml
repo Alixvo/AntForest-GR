@@ -1,0 +1,197 @@
+name: Build AntForest iOS Dylib
+
+# 触发方式：
+#   1. 推到 main / master —— 自动编译
+#   2. 打 v* 标签 —— 编译并发布 Release
+#   3. Actions 页面手动 Run workflow
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: 编译 dylib (macOS + iPhoneOS SDK)
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 定位工程目录（兼容「只传了 zip」「传了仓库 zip」「已解压源码」）
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+          project="$GITHUB_WORKSPACE"
+
+          if [ ! -f "$project/Makefile" ]; then
+            work="$GITHUB_WORKSPACE/_src"
+            rm -rf "$work"
+            mkdir -p "$work"
+            # 最多向下解压两层，兼容“仓库整包 zip 里再套一个源码 zip”
+            for depth in 1 2; do
+              zipfile="$(find "$GITHUB_WORKSPACE" "$work" -maxdepth 2 -type f -name '*.zip' | head -n 1)"
+              [ -n "$zipfile" ] || break
+              echo "解压第 ${depth} 层：$zipfile"
+              unzip -q -o "$zipfile" -d "$work"
+              rm -f "$zipfile"
+              makefile="$(find "$work" -maxdepth 4 -type f -name 'Makefile' | head -n 1)"
+              if [ -n "$makefile" ]; then
+                break
+              fi
+            done
+
+            makefile="$(find "$work" -maxdepth 4 -type f -name 'Makefile' | head -n 1)"
+            if [ -z "$makefile" ]; then
+              echo "::error::没找到 Makefile。请确认仓库根目录里有 AntForest 源码 zip（里面应包含 PortEntry.m 与 antforest/）"
+              echo "当前根目录内容："
+              ls -la "$GITHUB_WORKSPACE" || true
+              exit 1
+            fi
+            project="$(dirname "$makefile")"
+          fi
+
+          if [ ! -f "$project/PortEntry.m" ] || [ ! -d "$project/antforest" ]; then
+            echo "::error::工程目录结构异常：$project 缺少 PortEntry.m 或 antforest/"
+            ls -la "$project" || true
+            exit 1
+          fi
+
+          echo "工程目录：$project"
+          echo "project_dir=$project" >> "$GITHUB_OUTPUT"
+          {
+            echo "### 工程目录"
+            echo ""
+            echo '```'
+            echo "$project"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 环境自检（Xcode / SDK / clang / lipo）
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "SDK 版本: $(xcrun --sdk iphoneos --show-sdk-version)"
+          clang --version | head -n 2
+          lipo -info /usr/bin/true >/dev/null 2>&1 || true
+          {
+            echo "### 编译环境"
+            echo ""
+            echo '```'
+            xcodebuild -version
+            echo "iPhoneOS SDK $(xcrun --sdk iphoneos --show-sdk-version)"
+            clang --version | head -n 1
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 静态自检（不阻塞编译，仅诊断）
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          make test 2>&1 | tee /tmp/selftest.log
+
+      - name: 自检结果摘要
+        if: always()
+        shell: bash
+        run: |
+          if [ -s /tmp/selftest.log ]; then
+            passed=$(grep -c "✅" /tmp/selftest.log || true)
+            failed=$(grep -c "❌" /tmp/selftest.log || true)
+            {
+              echo "### 静态自检"
+              echo ""
+              echo "- 通过项：${passed:-0}"
+              echo "- 失败项：${failed:-0}"
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ "${failed:-0}" != "0" ]; then
+              echo "::warning::有 ${failed} 项静态自检未通过，编译继续"
+            fi
+          fi
+
+      - name: 编译通用 dylib（arm64 + arm64e）
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          make clean || true
+          make
+
+      - name: 校验产物架构与依赖
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          ls -lh build/
+          for f in build/*.dylib; do
+            echo "=== $f ==="
+            lipo -info "$f"
+            otool -L "$f" | head -n 15
+          done
+          test -f "build/AntForest-3.3.1.dylib" || { echo "::error::未生成 build/AntForest-3.3.1.dylib"; exit 1; }
+          {
+            echo "### 产物"
+            echo ""
+            echo '```'
+            for f in build/*.dylib; do
+              echo "$(basename "$f"): $(lipo -info "$f" | sed 's/.*are: //')"
+            done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 dylib 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: AntForest-3.3.1-dylib
+          path: ${{ steps.locate.outputs.project_dir }}/build/*.dylib
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 上传自检日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-log
+          path: /tmp/selftest.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  release:
+    name: 打标签时发布 Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: 下载产物
+        uses: actions/download-artifact@v4
+        with:
+          name: AntForest-3.3.1-dylib
+          path: dist
+
+      - name: 打包 zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -l
+          zip -r AntForest-3.3.1-dylib.zip . -x "*.DS_Store"
+
+      - name: 创建 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          files: dist/AntForest-3.3.1-dylib.zip
+          generate_release_notes: true
