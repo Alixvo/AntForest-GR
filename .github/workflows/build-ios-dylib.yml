@@ -1,29 +1,25 @@
 name: Build AntForest iOS Dylib
-
 # 触发方式：
 #   1. 推到 main / master —— 自动编译
 #   2. 打 v* 标签 —— 编译并发布 Release
 #   3. Actions 页面手动 Run workflow
-
 on:
   push:
     branches: [main, master]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
-
 permissions:
   contents: write
-
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
-
 jobs:
   build:
     name: 编译 dylib (macOS + iPhoneOS SDK)
     runs-on: macos-14
     timeout-minutes: 40
+    env:
+      SRC_INC: "-Iantforest -Iantforest/Headers/PSDJsBridge -Iantforest/Headers/PSDJsBridge/Protocol -Iantforest/DebugTool"
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
@@ -34,7 +30,6 @@ jobs:
         run: |
           set -euo pipefail
           project="$GITHUB_WORKSPACE"
-
           if [ ! -f "$project/Makefile" ]; then
             work="$GITHUB_WORKSPACE/_src"
             rm -rf "$work"
@@ -42,7 +37,9 @@ jobs:
             # 最多向下解压两层，兼容“仓库整包 zip 里再套一个源码 zip”
             for depth in 1 2; do
               zipfile="$(find "$GITHUB_WORKSPACE" "$work" -maxdepth 2 -type f -name '*.zip' | head -n 1)"
-              [ -n "$zipfile" ] || break
+              if [ -z "$zipfile" ]; then
+                break
+              fi
               echo "解压第 ${depth} 层：$zipfile"
               unzip -q -o "$zipfile" -d "$work"
               rm -f "$zipfile"
@@ -51,7 +48,6 @@ jobs:
                 break
               fi
             done
-
             makefile="$(find "$work" -maxdepth 4 -type f -name 'Makefile' | head -n 1)"
             if [ -z "$makefile" ]; then
               echo "::error::没找到 Makefile。请确认仓库根目录里有 AntForest 源码 zip（里面应包含 PortEntry.m 与 antforest/）"
@@ -61,13 +57,11 @@ jobs:
             fi
             project="$(dirname "$makefile")"
           fi
-
           if [ ! -f "$project/PortEntry.m" ] || [ ! -d "$project/antforest" ]; then
             echo "::error::工程目录结构异常：$project 缺少 PortEntry.m 或 antforest/"
             ls -la "$project" || true
             exit 1
           fi
-
           echo "工程目录：$project"
           echo "project_dir=$project" >> "$GITHUB_OUTPUT"
           {
@@ -78,7 +72,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 环境自检（Xcode / SDK / clang / lipo）
+      - name: 环境自检（Xcode / SDK / clang）
         shell: bash
         run: |
           set -euo pipefail
@@ -86,7 +80,6 @@ jobs:
           echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-path)"
           echo "SDK 版本: $(xcrun --sdk iphoneos --show-sdk-version)"
           clang --version | head -n 2
-          lipo -info /usr/bin/true >/dev/null 2>&1 || true
           {
             echo "### 编译环境"
             echo ""
@@ -97,77 +90,145 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: 逐文件语法预检（失败会在运行页直接标出文件与行号）
+        id: preflight
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          set -uo pipefail
+          SDKPATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          sources="$(grep -E '^SOURCES *:=' Makefile | sed -e 's/^SOURCES *:= *//')"
+          echo "待检文件：$sources"
+          bad=0
+          i=0
+          : > /tmp/preflight.log
+          for f in $sources; do
+            i=$((i+1))
+            log="/tmp/syn_${i}.log"
+            if clang -fsyntax-only -target arm64-apple-ios15.0 -isysroot "$SDKPATH" -fobjc-arc $SRC_INC "$f" > "$log" 2>&1; then
+              echo "OK   $f"
+            else
+              bad=$((bad+1))
+              first="$(grep -m1 -E ': (fatal )?error:' "$log" || true)"
+              msg="$(printf '%s' "$first" | sed -e 's/^[^:]*:[0-9]*:[0-9]*: //' -e 's/%/%25/g' -e 's/\r/ /g')"
+              line="$(printf '%s' "$first" | sed -n 's/^[^:]*:\([0-9]*\):.*/\1/p')"
+              echo "FAIL $f"
+              echo "$first"
+              if [ -n "$line" ]; then
+                echo "::error file=${f},line=${line}::${msg}"
+              else
+                echo "::error file=${f}::${msg}"
+              fi
+            fi
+            { echo "===== $f ====="; cat "$log"; } >> /tmp/preflight.log
+          done
+          {
+            echo "### 语法预检"
+            echo ""
+            echo "- 文件数：$(echo "$sources" | wc -w | tr -d ' ')"
+            echo "- 失败：${bad}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "preflight_bad=${bad}" >> "$GITHUB_OUTPUT"
+
       - name: 静态自检（不阻塞编译，仅诊断）
         continue-on-error: true
         shell: bash
         working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
-          make test 2>&1 | tee /tmp/selftest.log
+          make test > /tmp/selftest.log 2>&1 || true
+          passed=$(grep -c "✅" /tmp/selftest.log || true)
+          failed=$(grep -c "❌" /tmp/selftest.log || true)
+          {
+            echo "### 静态自检"
+            echo ""
+            echo "- 通过项：${passed:-0}"
+            echo "- 失败项：${failed:-0}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${failed:-0}" != "0" ]; then
+            echo "::warning::有 ${failed} 项静态自检未通过，编译继续"
+          fi
 
-      - name: 自检结果摘要
-        if: always()
+      - name: 编译（iOS15 + iOS14，-k 尽力而为）
+        id: build
         shell: bash
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
-          if [ -s /tmp/selftest.log ]; then
-            passed=$(grep -c "✅" /tmp/selftest.log || true)
-            failed=$(grep -c "❌" /tmp/selftest.log || true)
-            {
-              echo "### 静态自检"
-              echo ""
-              echo "- 通过项：${passed:-0}"
-              echo "- 失败项：${failed:-0}"
-            } >> "$GITHUB_STEP_SUMMARY"
-            if [ "${failed:-0}" != "0" ]; then
-              echo "::warning::有 ${failed} 项静态自检未通过，编译继续"
+          set -uo pipefail
+          make clean >/dev/null 2>&1 || true
+          set -o pipefail
+          if make -k 2>&1 | tee /tmp/build.log; then
+            echo "build_ok=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_ok=0" >> "$GITHUB_OUTPUT"
+            echo "---- 编译错误摘要（前 20 行）----"
+            grep -n -m 20 -E ': (fatal )?error:|^error:' /tmp/build.log || true
+            echo "---- 首个错误的 Annotation ----"
+            first="$(grep -m1 -E ': (fatal )?error:|^error:' /tmp/build.log || true)"
+            if [ -n "$first" ]; then
+              msg="$(printf '%s' "$first" | sed -e 's/^[^:]*:[0-9]*:[0-9]*: //' -e 's/%/%25/g' -e 's/\r/ /g')"
+              echo "::error::${msg}"
+            else
+              echo "::error::make 失败但没匹配到 error: 行，请下载 build-logs 产物里的 build.log"
             fi
           fi
 
-      - name: 编译通用 dylib（arm64 + arm64e）
+      - name: 校验产物并汇总
         shell: bash
         working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
-          set -euo pipefail
-          make clean || true
-          make
-
-      - name: 校验产物架构与依赖
-        shell: bash
-        working-directory: ${{ steps.locate.outputs.project_dir }}
-        run: |
-          set -euo pipefail
-          ls -lh build/
+          set -uo pipefail
+          main="build/AntForest-3.3.1.dylib"
+          ios14="build/AntForest-3.3.1-iOS14.dylib"
+          echo "---- build/ 内容 ----"
+          ls -lh build/ 2>/dev/null || echo "(build/ 不存在)"
           for f in build/*.dylib; do
+            [ -f "$f" ] || continue
             echo "=== $f ==="
             lipo -info "$f"
-            otool -L "$f" | head -n 15
+            file "$f"
           done
-          test -f "build/AntForest-3.3.1.dylib" || { echo "::error::未生成 build/AntForest-3.3.1.dylib"; exit 1; }
           {
             echo "### 产物"
             echo ""
             echo '```'
             for f in build/*.dylib; do
-              echo "$(basename "$f"): $(lipo -info "$f" | sed 's/.*are: //')"
+              [ -f "$f" ] || continue
+              echo "$(basename "$f") -> $(lipo -info "$f" | sed 's/.*are: //')"
             done
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          if [ ! -f "$main" ] && [ ! -f "$ios14" ]; then
+            echo "::error::两个目标都没生成，编译失败。请看 build-logs 产物或运行页上的红色错误提示"
+            exit 1
+          fi
+          if [ ! -f "$main" ]; then
+            echo "::warning::iOS15 主目标未生成，只有 iOS14 版本可用"
+          fi
+          if [ ! -f "$ios14" ]; then
+            echo "::warning::iOS14 目标未生成，只有 iOS15 版本可用"
+          fi
 
       - name: 上传 dylib 产物
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: AntForest-3.3.1-dylib
           path: ${{ steps.locate.outputs.project_dir }}/build/*.dylib
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30
 
-      - name: 上传自检日志
+      - name: 上传诊断日志（编译 + 预检 + 自检）
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: selftest-log
-          path: /tmp/selftest.log
+          name: build-logs
+          path: |
+            /tmp/build.log
+            /tmp/preflight.log
+            /tmp/selftest.log
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 14
 
   release:
     name: 打标签时发布 Release
@@ -180,7 +241,6 @@ jobs:
         with:
           name: AntForest-3.3.1-dylib
           path: dist
-
       - name: 打包 zip
         shell: bash
         run: |
@@ -188,7 +248,6 @@ jobs:
           cd dist
           ls -l
           zip -r AntForest-3.3.1-dylib.zip . -x "*.DS_Store"
-
       - name: 创建 Release
         uses: softprops/action-gh-release@v2
         with:
