@@ -37,30 +37,49 @@ jobs:
             work="$GITHUB_WORKSPACE/_src"
             rm -rf "$work"
             mkdir -p "$work"
-            # 根目录只允许一个 zip，避免新旧源码包并存时编错版本
+            # 多个 zip 并存时不再报错，自动挑版本号最大的（merge69 > merge68）
+            pick_zip() {
+              local best="" bestv=-1 v
+              while IFS= read -r f; do
+                [ -n "$f" ] || continue
+                v="$(printf '%s' "$f" | sed -n 's/.*merge\([0-9][0-9]*\).*/\1/p')"
+                if [ -z "$v" ]; then v=0; fi
+                if [ "$v" -gt "$bestv" ]; then
+                  best="$f"
+                  bestv="$v"
+                fi
+              done <<ZIPEOF
+          $(find "$GITHUB_WORKSPACE" "$work" -maxdepth 2 -type f -name '*.zip')
+          ZIPEOF
+              printf '%s\n' "$best"
+            }
+            # afmenu/ 是源码包里嵌套的旧副本（没有 AFMerge* 文件），必须排除；
+            # 同时取「层级最浅」的 Makefile，避免挑到深层副本
+            pick_makefile() {
+              find "$work" -maxdepth 4 -type f -name 'Makefile' -not -path '*/afmenu/*' \
+                | awk -F/ '{print NF" "$0}' | sort -n | head -n 1 | cut -d' ' -f2-
+            }
             ziplist="$(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -name '*.zip')"
             zcount="$(printf '%s\n' "$ziplist" | grep -c . || true)"
             if [ "${zcount:-0}" -gt 1 ]; then
-              echo "::error::仓库根目录有多个 zip，无法确定该编哪个："
-              printf '  %s\n' $ziplist
-              echo "::error::请只保留一个最新源码包，删掉旧的"
-              exit 1
+              echo "::warning::仓库根目录有 ${zcount} 个 zip，将自动选用版本号最大的源码包"
+              printf '  候选：%s\n' $ziplist
             fi
             # 最多向下解压两层，兼容“仓库整包 zip 里再套一个源码 zip”
             for depth in 1 2; do
-              zipfile="$(find "$GITHUB_WORKSPACE" "$work" -maxdepth 2 -type f -name '*.zip' | head -n 1)"
+              zipfile="$(pick_zip)"
               if [ -z "$zipfile" ]; then
                 break
               fi
-              echo "解压第 ${depth} 层：$zipfile"
+              echo "解压第 ${depth} 层：$(basename "$zipfile")"
               unzip -q -o "$zipfile" -d "$work"
               rm -f "$zipfile"
-              makefile="$(find "$work" -maxdepth 4 -type f -name 'Makefile' | head -n 1)"
+              makefile="$(pick_makefile)"
               if [ -n "$makefile" ]; then
                 break
               fi
             done
-            makefile="$(find "$work" -maxdepth 4 -type f -name 'Makefile' | head -n 1)"
+            makefile="$(pick_makefile)"
             if [ -z "$makefile" ]; then
               echo "::error::没找到 Makefile。请确认仓库根目录里有 AntForest 源码 zip（里面应包含 PortEntry.m 与 antforest/）"
               echo "当前根目录内容："
@@ -72,6 +91,11 @@ jobs:
           if [ ! -f "$project/PortEntry.m" ] || [ ! -d "$project/antforest" ]; then
             echo "::error::工程目录结构异常：$project 缺少 PortEntry.m 或 antforest/"
             ls -la "$project" || true
+            exit 1
+          fi
+          if [ ! -f "$project/antforest/AFMergeSports.m" ]; then
+            echo "::error::选到的工程是旧副本（缺 antforest/AFMergeSports.m），不是 merge 版本：$project"
+            echo "::error::请确认源码 zip 里包含合并后的 antforest/AFMerge* 文件"
             exit 1
           fi
           echo "工程目录：$project"
