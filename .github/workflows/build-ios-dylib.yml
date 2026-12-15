@@ -37,6 +37,15 @@ jobs:
             work="$GITHUB_WORKSPACE/_src"
             rm -rf "$work"
             mkdir -p "$work"
+            # 根目录只允许一个 zip，避免新旧源码包并存时编错版本
+            ziplist="$(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -name '*.zip')"
+            zcount="$(printf '%s\n' "$ziplist" | grep -c . || true)"
+            if [ "${zcount:-0}" -gt 1 ]; then
+              echo "::error::仓库根目录有多个 zip，无法确定该编哪个："
+              printf '  %s\n' $ziplist
+              echo "::error::请只保留一个最新源码包，删掉旧的"
+              exit 1
+            fi
             # 最多向下解压两层，兼容“仓库整包 zip 里再套一个源码 zip”
             for depth in 1 2; do
               zipfile="$(find "$GITHUB_WORKSPACE" "$work" -maxdepth 2 -type f -name '*.zip' | head -n 1)"
@@ -66,6 +75,12 @@ jobs:
             exit 1
           fi
           echo "工程目录：$project"
+          if command -v md5 >/dev/null 2>&1; then
+            src_zip="$(ls "$GITHUB_WORKSPACE"/*.zip 2>/dev/null | head -n 1 || true)"
+            if [ -n "$src_zip" ]; then
+              echo "源码包：$(basename "$src_zip")  MD5=$(md5 -q "$src_zip")"
+            fi
+          fi
           echo "project_dir=$project" >> "$GITHUB_OUTPUT"
           {
             echo "### 工程目录"
