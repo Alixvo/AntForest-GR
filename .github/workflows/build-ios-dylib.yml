@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+# 故意不设置 concurrency：RepoPocket 这类网页上传工具会在短时间内连推多次，
+# cancel-in-progress 会让「后一次提交」把「前一次正在跑的编译」直接掐掉，
+# 表现就是运行记录里一堆「已取消 / 1 秒」。
 jobs:
   build:
     name: 编译 dylib (macOS + iPhoneOS SDK)
